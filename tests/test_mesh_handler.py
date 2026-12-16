@@ -344,3 +344,67 @@ async def test_beacon_loop_sends_to_all_recipients():
     assert mesh_client.send_direct_text.call_count >= 2
     sent_prefixes = [c.args[0] for c in mesh_client.send_direct_text.call_args_list[:2]]
     assert sent_prefixes == [bytes.fromhex("7e554f70a1b2"), bytes.fromhex("aabbccddeeff")]
+
+
+@pytest.mark.asyncio
+async def test_mesh_client_send_self_advert():
+    from openhop_apc_ups.mesh.client import MeshCoreClient
+    from openhop_apc_ups.mesh.constants import (
+        ADVERT_TYPE_FLOOD,
+        ADVERT_TYPE_ZERO_HOP,
+        CMD_SEND_SELF_ADVERT,
+        RESP_CODE_ERR,
+        RESP_CODE_OK,
+    )
+
+    client = MeshCoreClient()
+    # Disconnected -> False without sending
+    assert await client.send_self_advert(flood=False) is False
+
+    # Connected -> sends zero-hop [0x07, 0x00] and handles RESP_CODE_OK
+    client._connected.set()
+    client._send_command_expect = AsyncMock(return_value=bytes([RESP_CODE_OK]))
+    assert await client.send_self_advert(flood=False) is True
+    payload_zero = client._send_command_expect.call_args[0][0]
+    assert payload_zero == bytes([CMD_SEND_SELF_ADVERT, ADVERT_TYPE_ZERO_HOP])
+
+    # Flood -> sends [0x07, 0x01]
+    assert await client.send_self_advert(flood=True) is True
+    payload_flood = client._send_command_expect.call_args[0][0]
+    assert payload_flood == bytes([CMD_SEND_SELF_ADVERT, ADVERT_TYPE_FLOOD])
+
+    # Error response -> False
+    client._send_command_expect = AsyncMock(return_value=bytes([RESP_CODE_ERR]))
+    assert await client.send_self_advert(flood=False) is False
+
+
+@pytest.mark.asyncio
+async def test_mesh_handler_send_zero_hop_advert():
+    monitor = UpsMonitor(Settings.from_dict({"meshcore_enabled": True}))
+    mesh_client = MagicMock()
+    mesh_client.connected = True
+    mesh_client.send_self_advert = AsyncMock(return_value=True)
+
+    handler = MeshHandler(Settings.from_dict({"meshcore_enabled": True}), monitor, mesh_client)
+    ok, msg = await handler.send_zero_hop_advert()
+    assert ok is True
+    assert "Zero-hop advert sent" in msg
+    mesh_client.send_self_advert.assert_awaited_once_with(flood=False)
+
+    # Companion rejects
+    mesh_client.send_self_advert = AsyncMock(return_value=False)
+    ok_rej, msg_rej = await handler.send_zero_hop_advert()
+    assert ok_rej is False
+    assert "rejected" in msg_rej
+
+    # Disconnected
+    mesh_client.connected = False
+    ok_disc, msg_disc = await handler.send_zero_hop_advert()
+    assert ok_disc is False
+    assert "not connected" in msg_disc
+
+    # Disabled
+    disabled_handler = MeshHandler(Settings.from_dict({"meshcore_enabled": False}), monitor, mesh_client)
+    ok_dis, msg_dis = await disabled_handler.send_zero_hop_advert()
+    assert ok_dis is False
+    assert "disabled" in msg_dis

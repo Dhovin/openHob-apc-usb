@@ -35,6 +35,7 @@
   const elAddRecipientBtn = document.getElementById("add-recipient-btn");
   const elSaveRecipientBtn = document.getElementById("save-recipient-btn");
   const elTestDmBtn = document.getElementById("test-dm-btn");
+  const elZeroHopAdvertBtn = document.getElementById("zero-hop-advert-btn");
   const elRecipientFeedback = document.getElementById("recipient-feedback");
 
   // Multi-recipient & combobox state
@@ -890,6 +891,7 @@
         currentCfg.direct_recipient_name = primary ? primary.name || null : null;
         currentCfg.telemetry_beacon_interval_seconds = 0; // ensure routine hourly beacons are silenced
         delete currentCfg._runtime;
+        delete currentCfg.pending_commands;
 
         const postResp = await apiFetch("/api/plugins/settings", {
           method: "POST",
@@ -994,6 +996,95 @@
         }
       } finally {
         elTestDmBtn.disabled = false;
+      }
+    });
+  }
+
+  async function pollCommandResult(cmdId, timeoutMs = 10000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      try {
+        let cmdResults = null;
+        const runtimeResp = await apiFetch(RUNTIME_API);
+        if (runtimeResp.ok) {
+          const rJson = await runtimeResp.json();
+          const rt = rJson && rJson.runtime ? rJson.runtime : rJson;
+          if (rt && Array.isArray(rt.cmd_results)) {
+            cmdResults = rt.cmd_results;
+          }
+        }
+        if (!cmdResults) {
+          const settingsResp = await apiFetch(SETTINGS_API);
+          if (settingsResp.ok) {
+            const sJson = await settingsResp.json();
+            const cfg = sJson && sJson.config ? sJson.config : sJson;
+            if (cfg && cfg._runtime && Array.isArray(cfg._runtime.cmd_results)) {
+              cmdResults = cfg._runtime.cmd_results;
+            }
+          }
+        }
+        if (cmdResults) {
+          const match = cmdResults.find((item) => item && item.id === cmdId);
+          if (match) return match;
+        }
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  // Zero-hop advert button handler (Command Mailbox -> MeshCoreClient.send_self_advert)
+  if (elZeroHopAdvertBtn) {
+    elZeroHopAdvertBtn.addEventListener("click", async () => {
+      elZeroHopAdvertBtn.disabled = true;
+      showFeedback("Sending zero-hop advert...", true);
+
+      const cmdId = `cmd_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+
+      try {
+        let currentCfg = {};
+        const getResp = await apiFetch(SETTINGS_API);
+        if (getResp.ok) {
+          const sJson = await getResp.json();
+          currentCfg = sJson && sJson.config ? sJson.config : sJson;
+        }
+
+        delete currentCfg._runtime;
+        const existingQueue = Array.isArray(currentCfg.pending_commands)
+          ? currentCfg.pending_commands.slice(-9)
+          : [];
+        existingQueue.push({
+          id: cmdId,
+          type: "send_zero_hop_advert",
+          timestamp: Math.floor(Date.now() / 1000),
+        });
+        currentCfg.pending_commands = existingQueue;
+
+        const postResp = await apiFetch("/api/plugins/settings", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            id: "openhop.apcups",
+            config: currentCfg,
+            restart: false,
+          }),
+        });
+
+        if (!postResp.ok) {
+          showFeedback("Failed to queue zero-hop advert command", false);
+          return;
+        }
+
+        const result = await pollCommandResult(cmdId, 10000);
+        if (result) {
+          showFeedback(result.message || (result.ok ? "Zero-hop advert sent!" : "Zero-hop advert failed"), Boolean(result.ok));
+        } else {
+          showFeedback("Zero-hop advert queued, but plugin daemon did not report back in time", false);
+        }
+      } catch (err) {
+        showFeedback(`Zero-hop advert error: ${err.message}`, false);
+      } finally {
+        elZeroHopAdvertBtn.disabled = false;
       }
     });
   }

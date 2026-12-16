@@ -11,9 +11,12 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
 from .constants import (
+    ADVERT_TYPE_FLOOD,
+    ADVERT_TYPE_ZERO_HOP,
     CMD_APP_START,
     CMD_DEVICE_QUERY,
     CMD_SEND_CHANNEL_TXT_MSG,
+    CMD_SEND_SELF_ADVERT,
     CMD_SEND_TXT_MSG,
     CMD_SYNC_NEXT_MESSAGE,
     FRAME_INBOUND_PREFIX,
@@ -184,6 +187,31 @@ class MeshCoreClient:
             return frame[0] == RESP_CODE_SENT
         except Exception as exc:
             logger.warning("Failed to send direct text: %s", exc)
+            return False
+
+    async def send_self_advert(self, *, flood: bool = False) -> bool:
+        """Broadcast a MeshCore self-advertisement packet (zero-hop by default)."""
+        if not self.connected:
+            logger.debug("Cannot send self-advert: MeshCore disconnected")
+            return False
+
+        advert_type = ADVERT_TYPE_FLOOD if flood else ADVERT_TYPE_ZERO_HOP
+        payload = bytes([CMD_SEND_SELF_ADVERT, advert_type])
+
+        try:
+            async with self._command_lock:
+                frame = await self._send_command_expect(
+                    payload,
+                    expected_codes={RESP_CODE_OK, RESP_CODE_ERR},
+                    command_label="send_self_advert",
+                )
+            if frame[0] == RESP_CODE_OK:
+                logger.info("MeshCore %s self-advert sent", "flood" if flood else "zero-hop")
+                return True
+            logger.warning("MeshCore self-advert rejected with code=%s", frame[0])
+            return False
+        except Exception as exc:
+            logger.warning("Failed to send self-advert: %s", exc)
             return False
 
     async def _connect_and_process(

@@ -29,6 +29,9 @@ class RuntimeWriter:
             data_dir = Path(data_env) if data_env else Path.cwd()
         self.data_dir = data_dir
         self.runtime_file = self.data_dir / "runtime.json"
+        self._processed_cmd_ids: set[str] = set()
+        self._processed_cmd_order: list[str] = []
+        self._cmd_results: list[dict[str, Any]] = []
 
     def write_runtime(
         self,
@@ -65,6 +68,7 @@ class RuntimeWriter:
             "ups": ups_dict,
             "events": monitor.recent_events,
             "history": monitor.history,
+            "cmd_results": list(self._cmd_results),
         }
 
         try:
@@ -91,6 +95,76 @@ class RuntimeWriter:
         except Exception as exc:
             logger.debug("Failed to write runtime / config snapshot: %s", exc)
 
+    def _record_processed_cmd(self, cmd_id: str) -> None:
+        self._processed_cmd_ids.add(cmd_id)
+        self._processed_cmd_order.append(cmd_id)
+        if len(self._processed_cmd_order) > 100:
+            oldest = self._processed_cmd_order.pop(0)
+            self._processed_cmd_ids.discard(oldest)
+
+    async def process_pending_commands(self, command_handler: Any) -> bool:
+        """Read, scrub, and execute idempotent UI commands from config.json."""
+        config_path = self.data_dir / "config.json"
+        if not config_path.is_file():
+            return False
+
+        try:
+            raw_cfg = json.loads(config_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+
+        if not isinstance(raw_cfg, dict):
+            return False
+
+        pending = raw_cfg.get("pending_commands")
+        if not isinstance(pending, list) or len(pending) == 0:
+            return False
+
+        # Scrub pending_commands immediately so restarts never replay commands
+        raw_cfg.pop("pending_commands", None)
+        try:
+            tmp_cfg = self.data_dir / f".config.{os.getpid()}.tmp"
+            tmp_cfg.write_text(json.dumps(raw_cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            tmp_cfg.replace(config_path)
+        except OSError as exc:
+            logger.debug("Failed to scrub pending_commands from %s: %s", config_path, exc)
+
+        handled = False
+        for entry in pending:
+            if not isinstance(entry, dict):
+                continue
+            cmd_id = str(entry.get("id") or "").strip()
+            cmd_type = str(entry.get("type") or "").strip()
+            if not cmd_id or not cmd_type:
+                continue
+            if cmd_id in self._processed_cmd_ids:
+                continue
+
+            self._record_processed_cmd(cmd_id)
+            handled = True
+
+            ok = False
+            message = f"Unknown command '{cmd_type}'"
+            try:
+                if cmd_type == "send_zero_hop_advert" and command_handler is not None and hasattr(command_handler, "send_zero_hop_advert"):
+                    ok, message = await command_handler.send_zero_hop_advert()
+            except Exception as exc:
+                ok = False
+                message = f"Command failed: {exc}"
+                logger.warning("Command '%s' (%s) raised exception: %s", cmd_type, cmd_id, exc)
+
+            self._cmd_results.append({
+                "id": cmd_id,
+                "type": cmd_type,
+                "ok": bool(ok),
+                "message": message,
+                "timestamp": time.time(),
+            })
+            if len(self._cmd_results) > 20:
+                self._cmd_results = self._cmd_results[-20:]
+
+        return handled
+
     async def run(
         self,
         monitor: UpsMonitor,
@@ -98,12 +172,25 @@ class RuntimeWriter:
         settings: Settings,
         stop_event: Any,
         interval: float = 3.0,
+        command_handler: Any = None,
+        command_poll_interval: float = 0.5,
     ) -> None:
-        """Periodic background writer loop."""
+        """Periodic background writer and command mailbox polling loop."""
+        sleep_step = min(interval, command_poll_interval) if command_handler is not None else interval
+        last_write = 0.0
+
         while not stop_event.is_set():
-            connected = mesh_connected_fn() if callable(mesh_connected_fn) else bool(mesh_connected_fn)
-            self.write_runtime(monitor, connected, settings)
+            handled = False
+            if command_handler is not None:
+                handled = await self.process_pending_commands(command_handler)
+
+            now = time.monotonic()
+            if handled or last_write == 0.0 or (now - last_write >= interval):
+                connected = mesh_connected_fn() if callable(mesh_connected_fn) else bool(mesh_connected_fn)
+                self.write_runtime(monitor, connected, settings)
+                last_write = now
+
             try:
-                await asyncio.wait_for(stop_event.wait(), timeout=interval)
+                await asyncio.wait_for(stop_event.wait(), timeout=sleep_step)
             except asyncio.TimeoutError:
                 pass

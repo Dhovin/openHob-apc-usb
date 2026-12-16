@@ -199,6 +199,18 @@ class MeshHandler:
             return True, f"Test alert sent to {', '.join(succeeded)}; failed for {', '.join(failed)}"
         return False, f"Companion rejected direct message to {', '.join(failed)}"
 
+    async def send_zero_hop_advert(self) -> tuple[bool, str]:
+        """Broadcast a zero-hop self-advertisement via the MeshCore Companion server."""
+        if not self.settings.meshcore_enabled:
+            return False, "MeshCore radio is disabled in settings"
+        if not self.mesh_client.connected:
+            return False, "MeshCore Companion server is not connected"
+
+        ok = await self.mesh_client.send_self_advert(flood=False)
+        if ok:
+            return True, "Zero-hop advert sent!"
+        return False, "Companion rejected zero-hop advert"
+
     async def run_beacon_loop(self, stop_event: asyncio.Event) -> None:
         """Periodic telemetry beacon loop sent only to configured direct recipients."""
         interval = self.settings.telemetry_beacon_interval_seconds

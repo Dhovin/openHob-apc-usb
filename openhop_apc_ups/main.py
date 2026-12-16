@@ -86,6 +86,7 @@ async def async_main() -> None:
                 settings,
                 stop_event,
                 interval=3.0,
+                command_handler=mesh_handler,
             ),
             name="runtime-writer",
         )
