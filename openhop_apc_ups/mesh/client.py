@@ -228,6 +228,7 @@ class MeshCoreClient:
                     payload,
                     expected_codes={RESP_CODE_OK, RESP_CODE_ERR},
                     command_label="send_self_advert",
+                    timeout=6.0,
                 )
             if frame[0] == RESP_CODE_OK:
                 logger.info(
@@ -262,6 +263,7 @@ class MeshCoreClient:
                     payload,
                     expected_codes={RESP_CODE_STATS, RESP_CODE_ERR},
                     command_label="get_packet_stats",
+                    timeout=3.0,
                 )
             if frame[0] != RESP_CODE_STATS or len(frame) < 30 or frame[1] != STATS_TYPE_PACKETS:
                 return None
@@ -371,6 +373,7 @@ class MeshCoreClient:
                     bytes([CMD_SET_DEVICE_TIME]) + struct.pack("<I", int(time.time())),
                     expected_codes={RESP_CODE_OK, RESP_CODE_ERR},
                     command_label="set_device_time",
+                    timeout=3.0,
                 )
             except Exception as exc:
                 logger.debug("Clock sync skipped during handshake: %s", exc)
@@ -482,6 +485,7 @@ class MeshCoreClient:
         *,
         expected_codes: set[int] | None,
         command_label: str,
+        timeout: float = 15.0,
     ) -> bytes:
         # Drain any stale unread frames before issuing the next synchronous command
         while not self._response_queue.empty():
@@ -492,7 +496,7 @@ class MeshCoreClient:
 
         await self._send_command(payload)
         while True:
-            frame = await asyncio.wait_for(self._response_queue.get(), timeout=15.0)
+            frame = await asyncio.wait_for(self._response_queue.get(), timeout=timeout)
             if not frame:
                 continue
             if frame[0] == RESP_CODE_CURR_TIME:

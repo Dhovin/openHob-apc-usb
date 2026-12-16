@@ -155,11 +155,45 @@
     return [];
   }
 
+  function buildZeroHopAdvertFrame() {
+    // Frame: '<' (0x3c), 2-byte LE length (1, 0), CMD_SEND_SELF_ADVERT (0x07)
+    return new Uint8Array([0x3c, 0x01, 0x00, 0x07]);
+  }
+
+  function parseFrameResponseCode(buffer) {
+    if (!(buffer instanceof Uint8Array)) return null;
+    let offset = 0;
+    while (offset < buffer.length) {
+      if (buffer[offset] !== 0x3e) {
+        offset += 1;
+        continue;
+      }
+      if (offset + 3 > buffer.length) {
+        return null;
+      }
+      const length = buffer[offset + 1] | (buffer[offset + 2] << 8);
+      if (offset + 3 + length > buffer.length) {
+        return null;
+      }
+      if (length > 0) {
+        const code = buffer[offset + 3];
+        if (code === 0 || code === 1) {
+          const errCode = length > 1 ? buffer[offset + 4] : null;
+          return { code, errCode, consumed: offset + 3 + length };
+        }
+      }
+      offset += 3 + length;
+    }
+    return null;
+  }
+
   if (typeof window !== "undefined") {
     window.__openHopApcUpsHelpers = Object.freeze({
       isChatContact,
       filterContacts,
       normalizeRecipients,
+      buildZeroHopAdvertFrame,
+      parseFrameResponseCode,
     });
   }
 
@@ -1001,6 +1035,154 @@
     });
   }
 
+  async function fetchCompanionInfo() {
+    try {
+      const resp = await apiFetch("/api/companion");
+      if (!resp.ok) return null;
+      const json = await resp.json();
+      const items = Array.isArray(json)
+        ? json
+        : json && Array.isArray(json.data)
+          ? json.data
+          : [];
+      if (items.length === 0) return null;
+      const active =
+        items.find((c) => c && c.companion_name && c.is_running !== false) ||
+        items.find((c) => c && c.companion_name) ||
+        items[0];
+      if (!active || !active.companion_name) return null;
+      return {
+        companion_name: String(active.companion_name),
+        node_name: active.node_name ? String(active.node_name) : String(active.companion_name),
+        public_key: active.public_key ? String(active.public_key) : null,
+      };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  async function fetchCompanionPacketStats(companionName) {
+    try {
+      const qs = companionName
+        ? `?type=packets&companion_name=${encodeURIComponent(companionName)}`
+        : "?type=packets";
+      const resp = await apiFetch(`/api/companion/stats${qs}`);
+      if (!resp.ok) return null;
+      const json = await resp.json();
+      const stats = json && json.data && typeof json.data === "object" ? json.data : json;
+      return stats && typeof stats.direct_tx === "number" ? stats : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function sendZeroHopAdvertViaWebSocket(companionName, timeoutMs = 6000) {
+    return new Promise((resolve, reject) => {
+      if (typeof WebSocket === "undefined") {
+        reject(new Error("WebSocket not supported"));
+        return;
+      }
+
+      const wsProto = window.location.protocol === "https:" ? "wss:" : "ws:";
+      const token = getJwtToken();
+      const params = new URLSearchParams({ companion_name: companionName });
+      if (token) {
+        params.set("token", token);
+      }
+      const wsUrl = `${wsProto}//${window.location.host}/ws/companion_frame?${params.toString()}`;
+
+      let ws = null;
+      let settled = false;
+      let rxBuffer = new Uint8Array(0);
+
+      const cleanup = () => {
+        clearTimeout(timerId);
+        if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+          try {
+            ws.close(1000, "done");
+          } catch (_) {}
+        }
+      };
+
+      const timerId = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          cleanup();
+          reject(new Error("WebSocket advert timed out"));
+        }
+      }, timeoutMs);
+
+      try {
+        ws = new WebSocket(wsUrl);
+        ws.binaryType = "arraybuffer";
+      } catch (err) {
+        clearTimeout(timerId);
+        reject(err);
+        return;
+      }
+
+      const appendAndParse = (chunkBytes) => {
+        const merged = new Uint8Array(rxBuffer.length + chunkBytes.length);
+        merged.set(rxBuffer, 0);
+        merged.set(chunkBytes, rxBuffer.length);
+        rxBuffer = merged;
+
+        const parsed = parseFrameResponseCode(rxBuffer);
+        if (parsed && !settled) {
+          settled = true;
+          cleanup();
+          resolve({ ok: parsed.code === 0, errCode: parsed.errCode });
+        }
+      };
+
+      ws.addEventListener("open", () => {
+        try {
+          ws.send(buildZeroHopAdvertFrame());
+        } catch (err) {
+          if (!settled) {
+            settled = true;
+            cleanup();
+            reject(err);
+          }
+        }
+      });
+
+      ws.addEventListener("message", async (event) => {
+        if (settled) return;
+        try {
+          if (event.data instanceof ArrayBuffer) {
+            appendAndParse(new Uint8Array(event.data));
+          } else if (typeof Blob !== "undefined" && event.data instanceof Blob) {
+            const buf = await event.data.arrayBuffer();
+            appendAndParse(new Uint8Array(buf));
+          }
+        } catch (err) {
+          if (!settled) {
+            settled = true;
+            cleanup();
+            reject(err);
+          }
+        }
+      });
+
+      ws.addEventListener("error", () => {
+        if (!settled) {
+          settled = true;
+          cleanup();
+          reject(new Error("Companion frame WebSocket error"));
+        }
+      });
+
+      ws.addEventListener("close", (ev) => {
+        if (!settled) {
+          settled = true;
+          cleanup();
+          reject(new Error(ev.reason || `Companion frame WebSocket closed (${ev.code})`));
+        }
+      });
+    });
+  }
+
   async function pollCommandResult(cmdId, timeoutMs = 10000) {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
@@ -1034,15 +1216,47 @@
     return null;
   }
 
-  // Zero-hop advert button handler (Command Mailbox -> MeshCoreClient.send_self_advert)
+  // Zero-hop advert button handler (Primary: /ws/companion_frame; Fallback: Daemon Command Mailbox)
   if (elZeroHopAdvertBtn) {
     elZeroHopAdvertBtn.addEventListener("click", async () => {
       elZeroHopAdvertBtn.disabled = true;
       showFeedback("Sending zero-hop advert...", true);
 
-      const cmdId = `cmd_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-
       try {
+        // 1. Primary path: direct WebSocket frame to openHop Companion Frame Proxy
+        const companion = await fetchCompanionInfo();
+        if (companion && companion.companion_name && typeof WebSocket !== "undefined") {
+          try {
+            const beforeStats = await fetchCompanionPacketStats(companion.companion_name);
+            const wsRes = await sendZeroHopAdvertViaWebSocket(companion.companion_name, 6000);
+            if (!wsRes.ok) {
+              showFeedback(`Companion ${companion.node_name} rejected zero-hop advert`, false);
+              return;
+            }
+            const afterStats = await fetchCompanionPacketStats(companion.companion_name);
+            if (beforeStats && afterStats) {
+              if (afterStats.direct_tx > beforeStats.direct_tx) {
+                showFeedback(
+                  `Zero-hop advert transmitted from ${companion.node_name} (direct TX #${afterStats.direct_tx})!`,
+                  true
+                );
+              } else {
+                showFeedback(
+                  `Companion ${companion.node_name} returned OK, but direct TX count did not increase — check repeater TX mode`,
+                  false
+                );
+              }
+            } else {
+              showFeedback(`Zero-hop advert sent from ${companion.node_name}!`, true);
+            }
+            return;
+          } catch (wsErr) {
+            console.debug("Direct WS zero-hop advert fallback to daemon mailbox:", wsErr.message);
+          }
+        }
+
+        // 2. Fallback path: Plugin Daemon Command Mailbox
+        const cmdId = `cmd_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
         let currentCfg = {};
         const getResp = await apiFetch(SETTINGS_API);
         if (getResp.ok) {
