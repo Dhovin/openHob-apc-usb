@@ -91,35 +91,76 @@
           <span class="lock-icon">🔒</span>
           <div>
             <h3>Encrypted Direct Message Alerts</h3>
-            <p class="recipient-subtitle">Power loss & battery alerts are sent exclusively as encrypted direct messages to the designated node.</p>
+            <p class="recipient-subtitle">Power loss &amp; battery alerts are sent exclusively as encrypted direct messages to the configured recipients.</p>
           </div>
         </div>
-        <div id="recipient-badge" class="badge offline">No Recipient (Alerts Muted)</div>
+        <div id="recipient-badge" class="badge offline">No Recipients (Alerts Muted)</div>
       </div>
 
       <div class="recipient-controls">
-        <div class="form-group">
-          <label for="contact-select">Select Contact from MeshCore</label>
-          <select id="contact-select" class="form-select">
-            <option value="">-- Loading contacts from MeshCore... --</option>
-          </select>
+        <div class="recipients-section">
+          <div class="recipients-list-header">
+            <span class="field-label">Alert Recipients</span>
+            <span id="unsaved-indicator" class="unsaved-pill hidden">Unsaved changes</span>
+          </div>
+          <ul id="recipients-list" class="recipients-list" aria-label="Configured alert recipients"></ul>
         </div>
 
-        <div class="form-row">
+        <div class="form-group">
+          <label for="contact-search">Select Contact from MeshCore</label>
+          <div id="contact-combobox" class="combobox">
+            <div class="combobox-input-wrap">
+              <input
+                id="contact-search"
+                type="search"
+                class="form-input combobox-input"
+                role="combobox"
+                aria-autocomplete="list"
+                aria-expanded="false"
+                aria-controls="contact-listbox"
+                aria-describedby="contact-filter-hint"
+                autocomplete="off"
+                autocorrect="off"
+                autocapitalize="none"
+                spellcheck="false"
+                placeholder="Search contacts by name or public key..."
+              />
+              <button
+                id="contact-toggle-btn"
+                type="button"
+                class="combobox-toggle"
+                aria-label="Toggle contacts list"
+                tabindex="-1"
+              >▾</button>
+            </div>
+            <ul
+              id="contact-listbox"
+              role="listbox"
+              class="combobox-listbox hidden"
+              aria-label="MeshCore contacts"
+            ></ul>
+          </div>
+          <div id="contact-filter-hint" class="field-hint">Loading contacts from MeshCore...</div>
+        </div>
+
+        <div class="form-row manual-add-row">
           <div class="form-group flex-2">
             <label for="recipient-pubkey">Recipient Public Key (Hex)</label>
-            <input id="recipient-pubkey" type="text" class="form-input" placeholder="e.g. 7e554f70a1b2c3d4..." autocomplete="off" spellcheck="false" />
+            <input id="recipient-pubkey" type="text" class="form-input" placeholder="e.g. 7e554f70a1b2c3d4..." autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" />
           </div>
           <div class="form-group flex-1">
-            <label for="recipient-label">Contact Name</label>
+            <label for="recipient-label">Contact Name (Optional)</label>
             <input id="recipient-label" type="text" class="form-input" placeholder="e.g. Operator Phone" />
+          </div>
+          <div class="form-group manual-add-btn-group">
+            <button id="add-recipient-btn" class="btn btn-secondary" type="button">+ Add Recipient</button>
           </div>
         </div>
 
         <div class="recipient-actions">
-          <button id="save-recipient-btn" class="btn btn-primary" type="button">Save Recipient</button>
+          <button id="save-recipient-btn" class="btn btn-primary" type="button">Save Recipients</button>
           <button id="test-dm-btn" class="btn btn-secondary" type="button">Send Test DM</button>
-          <span id="recipient-feedback" class="action-feedback hidden"></span>
+          <span id="recipient-feedback" class="action-feedback hidden" role="status" aria-live="polite"></span>
         </div>
       </div>
     </div>

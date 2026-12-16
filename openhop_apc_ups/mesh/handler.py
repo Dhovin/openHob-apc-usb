@@ -64,26 +64,49 @@ class MeshHandler:
         else:
             await self.mesh_client.send_channel_text(self.settings.meshcore_channel_idx, reply)
 
+    def _get_recipients(self) -> list[tuple[bytes, str]]:
+        """Return deduplicated (6-byte prefix, display_name) pairs for all configured recipients."""
+        recipients: list[tuple[bytes, str]] = []
+        seen_prefixes: set[bytes] = set()
+
+        for entry in self.settings.direct_recipients:
+            try:
+                raw_bytes = bytes.fromhex(entry.pubkey)
+            except ValueError:
+                continue
+            if len(raw_bytes) < 6:
+                continue
+            prefix = raw_bytes[:6]
+            if prefix in seen_prefixes:
+                continue
+            seen_prefixes.add(prefix)
+            recipients.append((prefix, entry.name or prefix.hex()[:8]))
+
+        if not recipients and self.settings.direct_recipient_pubkey:
+            try:
+                raw_bytes = bytes.fromhex(self.settings.direct_recipient_pubkey)
+                if len(raw_bytes) >= 6:
+                    prefix = raw_bytes[:6]
+                    name = self.settings.direct_recipient_name or prefix.hex()[:8]
+                    recipients.append((prefix, name))
+            except ValueError:
+                pass
+
+        return recipients
+
     def _get_recipient_prefix(self) -> bytes | None:
-        """Extract at least 6 bytes from configured recipient public key hex."""
-        if not self.settings.direct_recipient_pubkey:
-            return None
-        try:
-            prefix = bytes.fromhex(self.settings.direct_recipient_pubkey)
-            if len(prefix) >= 6:
-                return prefix[:6]
-        except ValueError:
-            pass
-        return None
+        """Extract at least 6 bytes from the primary configured recipient public key hex."""
+        recipients = self._get_recipients()
+        return recipients[0][0] if recipients else None
 
     def on_ups_event(self, event_type: str, data: UPSData, message: str | None = None) -> None:
         """Schedule encrypted direct message alert for UPS state changes."""
         if not self.settings.meshcore_enabled or not self.mesh_client.connected:
             return
 
-        recipient_prefix = self._get_recipient_prefix()
-        if recipient_prefix is None:
-            logger.info("UPS event '%s' occurred, but no direct recipient is configured (alerts muted).", event_type)
+        recipients = self._get_recipients()
+        if not recipients:
+            logger.info("UPS event '%s' occurred, but no direct recipients are configured (alerts muted).", event_type)
             return
 
         text: str | None = None
@@ -119,47 +142,80 @@ class MeshHandler:
             text = f"[UPS NOTICE] Communication Restored with UPS hardware ({data.model})."
 
         if text is not None:
-            asyncio.create_task(self._send_direct_alert(recipient_prefix, text))
+            asyncio.create_task(self._send_direct_alert_all(recipients, text))
 
-    async def _send_direct_alert(self, recipient_prefix: bytes, text: str) -> None:
-        success = await self.mesh_client.send_direct_text(recipient_prefix, text)
+    async def _send_direct_alert(self, recipient_prefix: bytes, text: str) -> bool:
+        try:
+            success = await self.mesh_client.send_direct_text(recipient_prefix, text)
+        except Exception as exc:
+            logger.warning("Error dispatching encrypted direct alert to %s: %s", recipient_prefix.hex(), exc)
+            return False
+
         if success:
             logger.info("Dispatched encrypted direct alert to %s: %s", recipient_prefix.hex(), text)
         else:
             logger.warning("Failed to dispatch encrypted direct alert to %s", recipient_prefix.hex())
+        return bool(success)
+
+    async def _send_direct_alert_all(
+        self,
+        recipients: list[tuple[bytes, str]],
+        text: str,
+    ) -> tuple[list[str], list[str]]:
+        """Dispatch encrypted direct message sequentially to each configured recipient."""
+        succeeded: list[str] = []
+        failed: list[str] = []
+        for prefix, name in recipients:
+            if await self._send_direct_alert(prefix, text):
+                succeeded.append(name)
+            else:
+                failed.append(name)
+        return succeeded, failed
 
     async def send_test_direct_alert(self) -> tuple[bool, str]:
-        """Dispatch a test encrypted direct message to the configured recipient."""
+        """Dispatch a test encrypted direct message to all configured recipients."""
         if not self.settings.meshcore_enabled:
             return False, "MeshCore radio is disabled in settings"
         if not self.mesh_client.connected:
             return False, "MeshCore Companion server is not connected"
 
-        prefix = self._get_recipient_prefix()
-        if prefix is None:
-            return False, "No recipient selected. Please select a contact and click Save Recipient."
+        recipients = self._get_recipients()
+        if not recipients:
+            return False, "No recipients configured. Please add a contact and click Save Recipients."
 
-        name = self.settings.direct_recipient_name or prefix.hex()[:8]
-        test_msg = f"[UPS TEST] Encrypted alert test from openHop APC UPS Monitor to {name}. Power monitoring is active."
-        success = await self.mesh_client.send_direct_text(prefix, test_msg)
-        if success:
-            logger.info("Sent test encrypted direct message to %s (%s)", name, prefix.hex())
-            return True, f"Test alert successfully sent to {name}"
-        return False, f"Companion rejected direct message to {name}"
+        succeeded: list[str] = []
+        failed: list[str] = []
+        for prefix, name in recipients:
+            test_msg = f"[UPS TEST] Encrypted alert test from openHop APC UPS Monitor to {name}. Power monitoring is active."
+            if await self._send_direct_alert(prefix, test_msg):
+                logger.info("Sent test encrypted direct message to %s (%s)", name, prefix.hex())
+                succeeded.append(name)
+            else:
+                failed.append(name)
+
+        if succeeded and not failed:
+            return True, f"Test alert successfully sent to {', '.join(succeeded)}"
+        if succeeded and failed:
+            return True, f"Test alert sent to {', '.join(succeeded)}; failed for {', '.join(failed)}"
+        return False, f"Companion rejected direct message to {', '.join(failed)}"
 
     async def run_beacon_loop(self, stop_event: asyncio.Event) -> None:
-        """Periodic telemetry beacon loop sent only to configured direct recipient."""
+        """Periodic telemetry beacon loop sent only to configured direct recipients."""
         interval = self.settings.telemetry_beacon_interval_seconds
         if interval <= 0:
             logger.info("MeshCore periodic telemetry heartbeat beacon disabled (interval=0)")
             return
 
-        recipient_prefix = self._get_recipient_prefix()
-        if recipient_prefix is None:
-            logger.info("MeshCore direct beacon disabled (no recipient configured)")
+        recipients = self._get_recipients()
+        if not recipients:
+            logger.info("MeshCore direct beacon disabled (no recipients configured)")
             return
 
-        logger.info("MeshCore telemetry direct beacon enabled for %s (interval=%ss)", recipient_prefix.hex(), interval)
+        logger.info(
+            "MeshCore telemetry direct beacon enabled for %d recipient(s) (interval=%ss)",
+            len(recipients),
+            interval,
+        )
         while not stop_event.is_set():
             try:
                 await asyncio.wait_for(stop_event.wait(), timeout=interval)
@@ -173,4 +229,4 @@ class MeshHandler:
                 data = self.monitor.current_data
                 if data is not None and data.status_enum != UPSStatus.COMM_LOST:
                     beacon_text = f"[BEACON] {data.format_mesh_summary()}"
-                    await self._send_direct_alert(recipient_prefix, beacon_text)
+                    await self._send_direct_alert_all(recipients, beacon_text)

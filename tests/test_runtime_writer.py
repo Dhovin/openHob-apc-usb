@@ -10,7 +10,12 @@ from openhop_apc_ups.web.runtime_writer import RuntimeWriter
 
 
 def test_runtime_writer_outputs(tmp_path: Path) -> None:
-    settings = Settings()
+    settings = Settings.from_dict({
+        "direct_recipients": [
+            {"pubkey": "7e554f70a1b2", "name": "Alice"},
+            {"pubkey": "aabbccddeeff", "name": "Bob"},
+        ]
+    })
     monitor = UpsMonitor(settings)
 
     test_data = UPSData(
@@ -49,12 +54,17 @@ def test_runtime_writer_outputs(tmp_path: Path) -> None:
     assert runtime_data["ups"]["model"] == "Back-UPS ES 600M1"
     assert runtime_data["ups"]["battery_charge_pct"] == 95.0
     assert runtime_data["apcupsd"]["command"] is not None
+    assert runtime_data["meshcore"]["direct_recipients"] == [
+        {"pubkey": "7e554f70a1b2", "name": "Alice"},
+        {"pubkey": "aabbccddeeff", "name": "Bob"},
+    ]
 
     # 2. Verify config.json has _runtime injected without losing config keys
     config_data = json.loads(config_file.read_text(encoding="utf-8"))
     assert config_data["driver"] == "auto"
     assert "_runtime" in config_data
     assert config_data["_runtime"]["ups"]["battery_charge_pct"] == 95.0
+    assert len(config_data["_runtime"]["meshcore"]["direct_recipients"]) == 2
 
 
 async def test_runtime_writer_run_loop(tmp_path: Path) -> None:

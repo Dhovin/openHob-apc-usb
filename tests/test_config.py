@@ -78,6 +78,78 @@ def test_direct_recipient_settings():
         Settings.from_dict({"direct_recipient_pubkey": "4b2116"})
 
 
+def test_multiple_direct_recipients_and_dedup():
+    s = Settings.from_dict({
+        "direct_recipients": [
+            {"pubkey": "7E554F70A1B2", "name": "Alice"},
+            {"public_key": "aabbccddeeff1122", "name": "Bob"},
+            # Duplicate 6-byte prefix with longer key should update existing entry
+            {"pubkey": "7e554f70a1b2c3d4e5f6", "name": "Alice Longer"},
+            # Bare hex string entry
+            "1122334455667788",
+        ]
+    })
+    assert len(s.direct_recipients) == 3
+    assert s.direct_recipients[0].pubkey == "7e554f70a1b2c3d4e5f6"
+    assert s.direct_recipients[0].name == "Alice"
+    assert s.direct_recipients[1].pubkey == "aabbccddeeff1122"
+    assert s.direct_recipients[1].name == "Bob"
+    assert s.direct_recipients[2].pubkey == "1122334455667788"
+    assert s.direct_recipients[2].name is None
+    # Legacy primary fields mirror the first recipient
+    assert s.direct_recipient_pubkey == "7e554f70a1b2c3d4e5f6"
+    assert s.direct_recipient_name == "Alice"
+
+
+def test_direct_recipients_validation_errors():
+    with pytest.raises(ConfigError, match="must be a list"):
+        Settings.from_dict({"direct_recipients": "not-a-list"})
+
+    with pytest.raises(ConfigError, match="must be valid hex"):
+        Settings.from_dict({"direct_recipients": [{"pubkey": "zzzzzzzzzzzz"}]})
+
+    with pytest.raises(ConfigError, match="at least 6 bytes"):
+        Settings.from_dict({"direct_recipients": [{"pubkey": "abcd12"}]})
+
+
+def test_legacy_single_recipient_migration(tmp_path):
+    import json
+
+    # 1. In-memory migration in Settings.from_dict
+    s = Settings.from_dict({
+        "direct_recipient_pubkey": "7E554F70A1B2C3D4",
+        "direct_recipient_name": "Operator",
+    })
+    assert len(s.direct_recipients) == 1
+    assert s.direct_recipients[0].pubkey == "7e554f70a1b2c3d4"
+    assert s.direct_recipients[0].name == "Operator"
+
+    # 2. Disk migration in load_settings
+    cfg_file = tmp_path / "config.json"
+    cfg_file.write_text(
+        json.dumps({
+            "direct_recipient_pubkey": "7E554F70A1B2C3D4",
+            "direct_recipient_name": "Operator",
+        }),
+        encoding="utf-8",
+    )
+    loaded = load_settings(tmp_path)
+    assert len(loaded.direct_recipients) == 1
+    assert loaded.direct_recipients[0].pubkey == "7e554f70a1b2c3d4"
+
+    persisted = json.loads(cfg_file.read_text(encoding="utf-8"))
+    assert persisted["direct_recipients"] == [{"pubkey": "7e554f70a1b2c3d4", "name": "Operator"}]
+
+    # 3. Clearing all recipients
+    cleared = Settings.from_dict({
+        "direct_recipients": [],
+        "direct_recipient_pubkey": None,
+        "direct_recipient_name": None,
+    })
+    assert cleared.direct_recipients == ()
+    assert cleared.direct_recipient_pubkey is None
+
+
 def test_legacy_3600_beacon_sanitized(tmp_path):
     # Dict with legacy 3600
     s = Settings.from_dict({"telemetry_beacon_interval_seconds": 3600})

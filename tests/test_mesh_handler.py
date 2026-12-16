@@ -215,3 +215,132 @@ async def test_beacon_loop_silent_when_interval_zero():
     # run_beacon_loop should return immediately
     await handler.run_beacon_loop(stop_event)
     mesh_client.send_direct_text.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_mesh_handler_multi_recipient_alert_and_resilience():
+    settings = Settings.from_dict({
+        "direct_recipients": [
+            {"pubkey": "7e554f70a1b2c3d4", "name": "Alice"},
+            {"pubkey": "aabbccddeeff1122", "name": "Bob"},
+            {"pubkey": "1122334455667788", "name": "Carol"},
+        ],
+        "meshcore_enabled": True,
+    })
+    monitor = UpsMonitor(settings)
+    mesh_client = MagicMock()
+    mesh_client.connected = True
+    # First recipient fails, second raises, third succeeds -> all attempted
+    mesh_client.send_direct_text = AsyncMock(side_effect=[False, RuntimeError("tx timeout"), True])
+    mesh_client.send_channel_text = AsyncMock()
+
+    handler = MeshHandler(settings, monitor, mesh_client)
+    test_data = UPSData(
+        model="Back-UPS ES 600M1",
+        status="ONBATT",
+        status_enum=UPSStatus.ON_BATTERY,
+        battery_charge_pct=80.0,
+        time_left_minutes=300.0,
+        line_voltage=0.0,
+        output_voltage=120.0,
+        load_pct=12.0,
+        battery_voltage=12.4,
+        internal_temp_c=None,
+        line_freq_hz=None,
+        last_transfer_reason="Power failure",
+        serial_number="4B2116P11398",
+        firmware="928.a8",
+        timestamp=1000.0,
+        driver_type="nis",
+    )
+
+    handler.on_ups_event(EVENT_POWER_LOST, test_data)
+    await asyncio.sleep(0.02)
+
+    assert mesh_client.send_direct_text.call_count == 3
+    sent_prefixes = [c.args[0] for c in mesh_client.send_direct_text.call_args_list]
+    assert sent_prefixes == [
+        bytes.fromhex("7e554f70a1b2"),
+        bytes.fromhex("aabbccddeeff"),
+        bytes.fromhex("112233445566"),
+    ]
+    mesh_client.send_channel_text.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_send_test_direct_alert_multi_recipient():
+    settings = Settings.from_dict({
+        "direct_recipients": [
+            {"pubkey": "7e554f70a1b2", "name": "Alice"},
+            {"pubkey": "aabbccddeeff", "name": "Bob"},
+        ],
+        "meshcore_enabled": True,
+    })
+    monitor = UpsMonitor(settings)
+    mesh_client = MagicMock()
+    mesh_client.connected = True
+    mesh_client.send_direct_text = AsyncMock(return_value=True)
+
+    handler = MeshHandler(settings, monitor, mesh_client)
+    ok, msg = await handler.send_test_direct_alert()
+    assert ok is True
+    assert "Alice" in msg and "Bob" in msg
+    assert mesh_client.send_direct_text.call_count == 2
+
+    # Partial failure
+    mesh_client.send_direct_text = AsyncMock(side_effect=[True, False])
+    ok_partial, msg_partial = await handler.send_test_direct_alert()
+    assert ok_partial is True
+    assert "Alice" in msg_partial and "failed for Bob" in msg_partial
+
+    # Empty recipients
+    empty_handler = MeshHandler(Settings.from_dict({"meshcore_enabled": True}), monitor, mesh_client)
+    ok_empty, msg_empty = await empty_handler.send_test_direct_alert()
+    assert ok_empty is False
+    assert "No recipients" in msg_empty
+
+
+@pytest.mark.asyncio
+async def test_beacon_loop_sends_to_all_recipients():
+    settings = Settings.from_dict({
+        "direct_recipients": [
+            {"pubkey": "7e554f70a1b2", "name": "Alice"},
+            {"pubkey": "aabbccddeeff", "name": "Bob"},
+        ],
+        "telemetry_beacon_interval_seconds": 1,
+        "explicit_hourly_beacon": True,
+        "meshcore_enabled": True,
+    })
+    monitor = UpsMonitor(settings)
+    monitor._current_data = UPSData(
+        model="Back-UPS ES 600M1",
+        status="ONLINE",
+        status_enum=UPSStatus.ONLINE,
+        battery_charge_pct=100.0,
+        time_left_minutes=500.0,
+        line_voltage=120.0,
+        output_voltage=120.0,
+        load_pct=10.0,
+        battery_voltage=13.5,
+        internal_temp_c=None,
+        line_freq_hz=None,
+        last_transfer_reason="None",
+        serial_number="4B2116P11398",
+        firmware="928.a8",
+        timestamp=1000.0,
+        driver_type="nis",
+    )
+    mesh_client = MagicMock()
+    mesh_client.connected = True
+    mesh_client.send_direct_text = AsyncMock(return_value=True)
+
+    handler = MeshHandler(settings, monitor, mesh_client)
+    stop_event = asyncio.Event()
+    task = asyncio.create_task(handler.run_beacon_loop(stop_event))
+    await asyncio.sleep(1.1)
+    stop_event.set()
+    await task
+
+    assert mesh_client.send_direct_text.call_count >= 2
+    sent_prefixes = [c.args[0] for c in mesh_client.send_direct_text.call_args_list[:2]]
+    assert sent_prefixes == [bytes.fromhex("7e554f70a1b2"), bytes.fromhex("aabbccddeeff")]

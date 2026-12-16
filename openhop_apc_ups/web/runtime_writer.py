@@ -55,6 +55,7 @@ class RuntimeWriter:
                 "channel_idx": settings.meshcore_channel_idx,
                 "direct_recipient_pubkey": settings.direct_recipient_pubkey,
                 "direct_recipient_name": settings.direct_recipient_name,
+                "direct_recipients": [r.to_dict() for r in settings.direct_recipients],
             },
             "apcupsd": {
                 "installed": is_apcupsd_installed(),

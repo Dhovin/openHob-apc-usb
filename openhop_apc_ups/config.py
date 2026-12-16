@@ -16,6 +16,29 @@ class ConfigError(ValueError):
     """Raised when configuration validation fails."""
 
 
+def _validate_recipient_pubkey(raw_pubkey: Any, field_name: str = "direct_recipient_pubkey") -> str:
+    """Normalize and validate a recipient public key hex string."""
+    pubkey = str(raw_pubkey).strip().lower()
+    try:
+        bytes.fromhex(pubkey)
+    except ValueError:
+        raise ConfigError(f"Invalid {field_name} '{pubkey}': must be valid hex")
+    if len(pubkey) < 12:
+        raise ConfigError(f"{field_name} must be at least 6 bytes (12 hex characters)")
+    return pubkey
+
+
+@dataclass(frozen=True)
+class DirectRecipient:
+    """Configured encrypted direct-message recipient."""
+
+    pubkey: str
+    name: str | None = None
+
+    def to_dict(self) -> dict[str, str | None]:
+        return {"pubkey": self.pubkey, "name": self.name}
+
+
 @dataclass(frozen=True)
 class Settings:
     driver: str = "auto"  # "auto", "nis", "usb", "simulator"
@@ -44,6 +67,7 @@ class Settings:
     query_trigger_words: tuple[str, ...] = ("!ups", "/ups", "ups", "ups status")
     direct_recipient_pubkey: str | None = None
     direct_recipient_name: str | None = None
+    direct_recipients: tuple[DirectRecipient, ...] = ()
     log_level: str = "INFO"
 
     @classmethod
@@ -123,20 +147,64 @@ class Settings:
 
         direct_recipient_pubkey = data.get("direct_recipient_pubkey")
         if direct_recipient_pubkey is not None:
-            direct_recipient_pubkey = str(direct_recipient_pubkey).strip().lower()
-            if not direct_recipient_pubkey:
+            raw_legacy_pk = str(direct_recipient_pubkey).strip()
+            if not raw_legacy_pk:
                 direct_recipient_pubkey = None
             else:
-                try:
-                    bytes.fromhex(direct_recipient_pubkey)
-                except ValueError:
-                    raise ConfigError(f"Invalid direct_recipient_pubkey '{direct_recipient_pubkey}': must be valid hex")
-                if len(direct_recipient_pubkey) < 12:
-                    raise ConfigError("direct_recipient_pubkey must be at least 6 bytes (12 hex characters)")
+                direct_recipient_pubkey = _validate_recipient_pubkey(raw_legacy_pk, "direct_recipient_pubkey")
 
         direct_recipient_name = data.get("direct_recipient_name")
         if direct_recipient_name is not None:
             direct_recipient_name = str(direct_recipient_name).strip() or None
+
+        parsed_recipients: list[DirectRecipient] = []
+        prefix_index: dict[str, int] = {}
+        raw_recipients = data.get("direct_recipients")
+        if raw_recipients is not None:
+            if not isinstance(raw_recipients, (list, tuple)):
+                raise ConfigError("direct_recipients must be a list")
+
+            for idx, entry in enumerate(raw_recipients):
+                if isinstance(entry, str):
+                    raw_pk = entry.strip()
+                    if not raw_pk:
+                        continue
+                    pk = _validate_recipient_pubkey(raw_pk, f"direct_recipients[{idx}]")
+                    name: str | None = None
+                elif isinstance(entry, dict):
+                    raw_pk_val = entry.get("pubkey")
+                    if raw_pk_val is None:
+                        raw_pk_val = entry.get("public_key")
+                    if raw_pk_val is None or not str(raw_pk_val).strip():
+                        continue
+                    pk = _validate_recipient_pubkey(raw_pk_val, f"direct_recipients[{idx}].pubkey")
+                    raw_name = entry.get("name")
+                    name = str(raw_name).strip() or None if raw_name is not None else None
+                else:
+                    raise ConfigError(f"Invalid direct_recipients[{idx}]: expected object or hex string")
+
+                prefix = pk[:12]
+                if prefix in prefix_index:
+                    existing_idx = prefix_index[prefix]
+                    existing = parsed_recipients[existing_idx]
+                    best_pk = pk if len(pk) > len(existing.pubkey) else existing.pubkey
+                    best_name = existing.name if existing.name is not None else name
+                    parsed_recipients[existing_idx] = DirectRecipient(pubkey=best_pk, name=best_name)
+                else:
+                    prefix_index[prefix] = len(parsed_recipients)
+                    parsed_recipients.append(DirectRecipient(pubkey=pk, name=name))
+
+        # Backward compatibility: migrate legacy single-recipient fields if direct_recipients is empty,
+        # and mirror primary recipient onto legacy fields when direct_recipients is populated.
+        if not parsed_recipients and direct_recipient_pubkey is not None:
+            parsed_recipients.append(
+                DirectRecipient(pubkey=direct_recipient_pubkey, name=direct_recipient_name)
+            )
+        elif parsed_recipients:
+            direct_recipient_pubkey = parsed_recipients[0].pubkey
+            direct_recipient_name = parsed_recipients[0].name
+
+        direct_recipients = tuple(parsed_recipients)
 
         return cls(
             driver=driver,
@@ -165,6 +233,7 @@ class Settings:
             query_trigger_words=query_trigger_words,
             direct_recipient_pubkey=direct_recipient_pubkey,
             direct_recipient_name=direct_recipient_name,
+            direct_recipients=direct_recipients,
             log_level=log_level,
         )
 
@@ -181,16 +250,33 @@ def load_settings(data_dir: Path | None = None) -> Settings:
             raw = json.loads(config_file.read_text(encoding="utf-8"))
             logger.info("Loaded configuration from %s", config_file)
 
+            migrated = False
+
             # Auto-migrate legacy 3600s beacon interval on disk if present
             if raw.get("telemetry_beacon_interval_seconds") == 3600 and not raw.get("explicit_hourly_beacon"):
                 raw["telemetry_beacon_interval_seconds"] = 0
+                migrated = True
+                logger.info("Migrated legacy telemetry_beacon_interval_seconds (3600 -> 0) in %s", config_file)
+
+            # Auto-migrate legacy single direct_recipient_pubkey into direct_recipients list
+            legacy_pk = raw.get("direct_recipient_pubkey")
+            if isinstance(legacy_pk, str) and legacy_pk.strip() and not raw.get("direct_recipients"):
+                norm_pk = legacy_pk.strip().lower()
+                raw_name = raw.get("direct_recipient_name")
+                norm_name = str(raw_name).strip() or None if raw_name is not None else None
+                raw["direct_recipients"] = [{"pubkey": norm_pk, "name": norm_name}]
+                migrated = True
+                logger.info("Migrated legacy direct_recipient_pubkey to direct_recipients in %s", config_file)
+
+            settings = Settings.from_dict(raw)
+
+            if migrated:
                 try:
                     config_file.write_text(json.dumps(raw, indent=2), encoding="utf-8")
-                    logger.info("Migrated legacy telemetry_beacon_interval_seconds (3600 -> 0) in %s", config_file)
                 except Exception as write_err:
                     logger.debug("Failed to persist migrated config: %s", write_err)
 
-            return Settings.from_dict(raw)
+            return settings
         except Exception as exc:
             logger.warning("Failed to parse %s (%s); falling back to default configuration", config_file, exc)
 

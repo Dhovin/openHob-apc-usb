@@ -58,3 +58,20 @@ def test_openhop_manifest_conformance():
     assert isinstance(defaults, dict)
     assert "poll_interval_seconds" in defaults
     assert "meshcore_channel_idx" in defaults
+    assert "direct_recipients" in defaults
+    assert defaults["direct_recipients"] == []
+
+    # config.default.json must match manifest defaults identically
+    default_cfg_path = Path("config.default.json")
+    assert default_cfg_path.is_file(), "config.default.json must exist"
+    default_cfg = json.loads(default_cfg_path.read_text(encoding="utf-8"))
+    assert defaults == default_cfg
+
+
+def test_ui_csp_compliance():
+    html = Path("ui/index.html").read_text(encoding="utf-8")
+    assert not re.search(r"\son[a-z]+\s*=", html, re.IGNORECASE), "Inline event handlers violate CSP"
+
+    js = Path("ui/app.js").read_text(encoding="utf-8")
+    assert ".innerHTML" not in js, "innerHTML assignment violates CSP/XSS discipline"
+    assert ".outerHTML" not in js, "outerHTML assignment violates CSP/XSS discipline"

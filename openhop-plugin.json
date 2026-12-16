@@ -2,7 +2,7 @@
   "schema": 1,
   "id": "openhop.apcups",
   "name": "APC UPS Monitor",
-  "version": "1.0.10",
+  "version": "1.1.0",
   "description": "Monitors an APC UPS via USB, tracks battery & power telemetry, and broadcasts alerts over MeshCore radio.",
   "runtime": {
     "type": "python",
@@ -40,6 +40,7 @@
       "query_trigger_words": ["!ups", "/ups", "ups", "ups status"],
       "direct_recipient_pubkey": null,
       "direct_recipient_name": null,
+      "direct_recipients": [],
       "log_level": "INFO"
     }
   }

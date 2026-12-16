@@ -25,5 +25,6 @@
   "query_trigger_words": ["!ups", "/ups", "ups", "ups status"],
   "direct_recipient_pubkey": null,
   "direct_recipient_name": null,
+  "direct_recipients": [],
   "log_level": "INFO"
 }
