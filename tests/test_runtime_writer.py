@@ -38,72 +38,48 @@ def test_runtime_writer_outputs(tmp_path: Path) -> None:
     )
     monitor._current_data = test_data
 
-    # Pre-create config.json to test _runtime enrichment
-    config_file = tmp_path / "config.json"
-    config_file.write_text(json.dumps({"driver": "auto", "nis_port": 3551}), encoding="utf-8")
-
-    writer = RuntimeWriter(data_dir=tmp_path)
-    writer.write_runtime(monitor, mesh_connected=False, settings=settings)
-
-    # 1. Verify runtime.json exists and has valid payload
-    runtime_file = tmp_path / "runtime.json"
-    assert runtime_file.is_file()
-
-
-async def test_runtime_writer_command_mailbox_zero_hop_advert(tmp_path: Path) -> None:
-    from unittest.mock import AsyncMock, MagicMock
-
-    settings = Settings()
-    monitor = UpsMonitor(settings)
-    writer = RuntimeWriter(data_dir=tmp_path)
-
-    command_handler = MagicMock()
-    command_handler.send_zero_hop_advert = AsyncMock(return_value=(True, "Zero-hop advert sent!"))
-
+    # Pre-create config.json with pending_commands to test _runtime enrichment and preservation
     config_file = tmp_path / "config.json"
     config_file.write_text(
         json.dumps({
             "driver": "auto",
-            "pending_commands": [
-                {"id": "cmd_test_1", "type": "send_zero_hop_advert", "timestamp": 1730000000},
-                {"id": "cmd_test_1", "type": "send_zero_hop_advert", "timestamp": 1730000001},
-            ],
+            "nis_port": 3551,
+            "pending_commands": [{"id": "cmd_keep", "type": "send_zero_hop_advert", "timestamp": 1}],
         }),
         encoding="utf-8",
     )
 
-    handled = await writer.process_pending_commands(command_handler)
-    assert handled is True
-    command_handler.send_zero_hop_advert.assert_awaited_once()
+    writer = RuntimeWriter(data_dir=tmp_path)
+    writer.write_runtime(
+        monitor,
+        mesh_connected=True,
+        settings=settings,
+        mesh_info={"port": 5051, "node_name": "UPS-Mesh", "public_key": "cd" * 32},
+    )
 
-    # pending_commands must be scrubbed from config.json
-    updated_cfg = json.loads(config_file.read_text(encoding="utf-8"))
-    assert "pending_commands" not in updated_cfg
-
-    # cmd_results must be published to runtime.json and _runtime
-    writer.write_runtime(monitor, mesh_connected=True, settings=settings)
-    runtime_data = json.loads((tmp_path / "runtime.json").read_text(encoding="utf-8"))
-    assert len(runtime_data["cmd_results"]) == 1
-    assert runtime_data["cmd_results"][0]["id"] == "cmd_test_1"
-    assert runtime_data["cmd_results"][0]["ok"] is True
-    assert runtime_data["cmd_results"][0]["message"] == "Zero-hop advert sent!"
-
-    config_after_write = json.loads(config_file.read_text(encoding="utf-8"))
-    assert config_after_write["_runtime"]["cmd_results"][0]["id"] == "cmd_test_1"
+    # 1. Verify runtime.json exists and has valid payload including live mesh_info
+    runtime_file = tmp_path / "runtime.json"
+    assert runtime_file.is_file()
     runtime_data = json.loads(runtime_file.read_text(encoding="utf-8"))
 
     assert runtime_data["plugin_id"] == "openhop.apcups"
     assert runtime_data["ups"]["model"] == "Back-UPS ES 600M1"
     assert runtime_data["ups"]["battery_charge_pct"] == 95.0
     assert runtime_data["apcupsd"]["command"] is not None
+    assert runtime_data["meshcore"]["port"] == 5051
+    assert runtime_data["meshcore"]["node_name"] == "UPS-Mesh"
+    assert runtime_data["meshcore"]["public_key"] == "cd" * 32
     assert runtime_data["meshcore"]["direct_recipients"] == [
         {"pubkey": "7e554f70a1b2", "name": "Alice"},
         {"pubkey": "aabbccddeeff", "name": "Bob"},
     ]
 
-    # 2. Verify config.json has _runtime injected without losing config keys
+    # 2. Verify config.json has _runtime injected without losing config keys or pending_commands
     config_data = json.loads(config_file.read_text(encoding="utf-8"))
     assert config_data["driver"] == "auto"
+    assert config_data["pending_commands"] == [
+        {"id": "cmd_keep", "type": "send_zero_hop_advert", "timestamp": 1}
+    ]
     assert "_runtime" in config_data
     assert config_data["_runtime"]["ups"]["battery_charge_pct"] == 95.0
     assert len(config_data["_runtime"]["meshcore"]["direct_recipients"]) == 2

@@ -38,6 +38,7 @@ class RuntimeWriter:
         monitor: UpsMonitor,
         mesh_connected: bool,
         settings: Settings,
+        mesh_info: dict[str, Any] | None = None,
     ) -> None:
         """Atomically dump state into runtime.json."""
         current = monitor.current_data
@@ -47,6 +48,14 @@ class RuntimeWriter:
             getattr(monitor.driver, "_connected", True)
         )
 
+        live_port = (
+            int(mesh_info["port"])
+            if isinstance(mesh_info, dict) and mesh_info.get("port")
+            else settings.meshcore_port
+        )
+        live_name = mesh_info.get("node_name") if isinstance(mesh_info, dict) else None
+        live_pubkey = mesh_info.get("public_key") if isinstance(mesh_info, dict) else None
+
         payload: dict[str, Any] = {
             "plugin_id": "openhop.apcups",
             "updated_at": time.time(),
@@ -54,7 +63,9 @@ class RuntimeWriter:
                 "enabled": settings.meshcore_enabled,
                 "connected": mesh_connected,
                 "host": settings.meshcore_host,
-                "port": settings.meshcore_port,
+                "port": live_port,
+                "node_name": live_name,
+                "public_key": live_pubkey,
                 "channel_idx": settings.meshcore_channel_idx,
                 "direct_recipient_pubkey": settings.direct_recipient_pubkey,
                 "direct_recipient_name": settings.direct_recipient_name,
@@ -81,17 +92,21 @@ class RuntimeWriter:
             # 2. Publish _runtime into config.json (matches openHop Prometheus / settings standard)
             config_path = self.data_dir / "config.json"
             raw_cfg: dict[str, Any] = {}
+            can_update_cfg = True
             if config_path.is_file():
                 try:
                     loaded = json.loads(config_path.read_text(encoding="utf-8"))
                     if isinstance(loaded, dict):
                         raw_cfg = loaded
+                    else:
+                        can_update_cfg = False
                 except (OSError, ValueError):
-                    raw_cfg = {}
-            raw_cfg["_runtime"] = payload
-            tmp_cfg = self.data_dir / f".config.{os.getpid()}.tmp"
-            tmp_cfg.write_text(json.dumps(raw_cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-            tmp_cfg.replace(config_path)
+                    can_update_cfg = False
+            if can_update_cfg:
+                raw_cfg["_runtime"] = payload
+                tmp_cfg = self.data_dir / f".config.{os.getpid()}.tmp"
+                tmp_cfg.write_text(json.dumps(raw_cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                tmp_cfg.replace(config_path)
         except Exception as exc:
             logger.debug("Failed to write runtime / config snapshot: %s", exc)
 
@@ -174,6 +189,7 @@ class RuntimeWriter:
         interval: float = 3.0,
         command_handler: Any = None,
         command_poll_interval: float = 0.5,
+        mesh_info_fn: Any = None,
     ) -> None:
         """Periodic background writer and command mailbox polling loop."""
         sleep_step = min(interval, command_poll_interval) if command_handler is not None else interval
@@ -187,7 +203,8 @@ class RuntimeWriter:
             now = time.monotonic()
             if handled or last_write == 0.0 or (now - last_write >= interval):
                 connected = mesh_connected_fn() if callable(mesh_connected_fn) else bool(mesh_connected_fn)
-                self.write_runtime(monitor, connected, settings)
+                mesh_info = mesh_info_fn() if callable(mesh_info_fn) else mesh_info_fn
+                self.write_runtime(monitor, connected, settings, mesh_info=mesh_info)
                 last_write = now
 
             try:

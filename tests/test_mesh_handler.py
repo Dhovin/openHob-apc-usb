@@ -351,7 +351,6 @@ async def test_mesh_client_send_self_advert():
     from openhop_apc_ups.mesh.client import MeshCoreClient
     from openhop_apc_ups.mesh.constants import (
         ADVERT_TYPE_FLOOD,
-        ADVERT_TYPE_ZERO_HOP,
         CMD_SEND_SELF_ADVERT,
         RESP_CODE_ERR,
         RESP_CODE_OK,
@@ -361,12 +360,12 @@ async def test_mesh_client_send_self_advert():
     # Disconnected -> False without sending
     assert await client.send_self_advert(flood=False) is False
 
-    # Connected -> sends zero-hop [0x07, 0x00] and handles RESP_CODE_OK
+    # Connected -> sends canonical 1-byte zero-hop [0x07] and handles RESP_CODE_OK
     client._connected.set()
     client._send_command_expect = AsyncMock(return_value=bytes([RESP_CODE_OK]))
     assert await client.send_self_advert(flood=False) is True
     payload_zero = client._send_command_expect.call_args[0][0]
-    assert payload_zero == bytes([CMD_SEND_SELF_ADVERT, ADVERT_TYPE_ZERO_HOP])
+    assert payload_zero == bytes([CMD_SEND_SELF_ADVERT])
 
     # Flood -> sends [0x07, 0x01]
     assert await client.send_self_advert(flood=True) is True
@@ -379,31 +378,117 @@ async def test_mesh_client_send_self_advert():
 
 
 @pytest.mark.asyncio
+async def test_mesh_client_drains_stale_frames_and_parses_self_info_and_stats():
+    import struct
+    from openhop_apc_ups.mesh.client import MeshCoreClient
+    from openhop_apc_ups.mesh.constants import (
+        CMD_GET_STATS,
+        RESP_CODE_ERR,
+        RESP_CODE_OK,
+        RESP_CODE_SELF_INFO,
+        RESP_CODE_STATS,
+        STATS_TYPE_PACKETS,
+    )
+
+    client = MeshCoreClient(port=5051)
+    assert client.active_port == 5051
+
+    # 1. Stale frames in _response_queue are drained before sending command
+    await client._response_queue.put(bytes([RESP_CODE_OK]))
+    client._send_command = AsyncMock()
+
+    async def _push_real_reply(payload: bytes) -> None:
+        await client._response_queue.put(bytes([RESP_CODE_ERR, 0x01]))
+
+    client._send_command.side_effect = _push_real_reply
+    reply = await client._send_command_expect(
+        bytes([CMD_GET_STATS, STATS_TYPE_PACKETS]),
+        expected_codes={RESP_CODE_OK, RESP_CODE_ERR},
+        command_label="test",
+    )
+    assert reply == bytes([RESP_CODE_ERR, 0x01])
+
+    # 2. _parse_self_info extracts 32-byte public_key and node_name
+    pubkey_bytes = bytes.fromhex("ab" * 32)
+    self_info = (
+        bytes([RESP_CODE_SELF_INFO, 1, 20, 22])
+        + pubkey_bytes
+        + b"\x00" * (58 - 36)
+        + b"UPS-Companion"
+    )
+    client._parse_self_info(self_info)
+    assert client.public_key == "ab" * 32
+    assert client.node_name == "UPS-Companion"
+
+    # 3. get_packet_stats parses <IIIIIII counters and returns None on error
+    client._connected.set()
+    stats_frame = bytes([RESP_CODE_STATS, STATS_TYPE_PACKETS]) + struct.pack(
+        "<IIIIIII", 10, 20, 3, 7, 5, 4, 1
+    )
+    client._send_command_expect = AsyncMock(return_value=stats_frame)
+    stats = await client.get_packet_stats()
+    assert stats == {
+        "recv": 10,
+        "sent": 20,
+        "flood_tx": 3,
+        "direct_tx": 7,
+        "flood_rx": 5,
+        "direct_rx": 4,
+        "recv_errors": 1,
+    }
+
+    client._send_command_expect = AsyncMock(return_value=bytes([RESP_CODE_ERR]))
+    assert await client.get_packet_stats() is None
+
+
+@pytest.mark.asyncio
 async def test_mesh_handler_send_zero_hop_advert():
     monitor = UpsMonitor(Settings.from_dict({"meshcore_enabled": True}))
     mesh_client = MagicMock()
     mesh_client.connected = True
+    mesh_client.active_port = 5050
+    mesh_client.node_name = "UPS-Node"
+    mesh_client.public_key = "7e554f70a1b2c3d4" + "00" * 24
     mesh_client.send_self_advert = AsyncMock(return_value=True)
 
+    # 1. Verified direct_tx increment
+    mesh_client.get_packet_stats = AsyncMock(
+        side_effect=[{"direct_tx": 4}, {"direct_tx": 5}]
+    )
     handler = MeshHandler(Settings.from_dict({"meshcore_enabled": True}), monitor, mesh_client)
     ok, msg = await handler.send_zero_hop_advert()
     assert ok is True
-    assert "Zero-hop advert sent" in msg
+    assert "Zero-hop advert transmitted from UPS-Node" in msg
+    assert "direct TX #5" in msg
     mesh_client.send_self_advert.assert_awaited_once_with(flood=False)
 
-    # Companion rejects
+    # 2. OK without direct_tx increment -> False with warning
+    mesh_client.get_packet_stats = AsyncMock(
+        side_effect=[{"direct_tx": 5}, {"direct_tx": 5}]
+    )
+    ok_stalled, msg_stalled = await handler.send_zero_hop_advert()
+    assert ok_stalled is False
+    assert "did not increase" in msg_stalled
+
+    # 3. Fallback when stats unavailable
+    mesh_client.get_packet_stats = AsyncMock(return_value=None)
+    ok_nostats, msg_nostats = await handler.send_zero_hop_advert()
+    assert ok_nostats is True
+    assert "Zero-hop advert sent from UPS-Node" in msg_nostats
+
+    # 4. Companion rejects
     mesh_client.send_self_advert = AsyncMock(return_value=False)
     ok_rej, msg_rej = await handler.send_zero_hop_advert()
     assert ok_rej is False
     assert "rejected" in msg_rej
 
-    # Disconnected
+    # 5. Disconnected
     mesh_client.connected = False
     ok_disc, msg_disc = await handler.send_zero_hop_advert()
     assert ok_disc is False
     assert "not connected" in msg_disc
 
-    # Disabled
+    # 6. Disabled
     disabled_handler = MeshHandler(Settings.from_dict({"meshcore_enabled": False}), monitor, mesh_client)
     ok_dis, msg_dis = await disabled_handler.send_zero_hop_advert()
     assert ok_dis is False

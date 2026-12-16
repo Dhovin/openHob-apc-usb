@@ -374,7 +374,8 @@
     if (data.meshcore && data.meshcore.enabled) {
       if (data.meshcore.connected) {
         elMeshDot.classList.add("connected");
-        elMeshLabel.textContent = `MeshCore (Port ${data.meshcore.port})`;
+        const namePart = data.meshcore.node_name ? `: ${data.meshcore.node_name}` : "";
+        elMeshLabel.textContent = `MeshCore${namePart} (Port ${data.meshcore.port})`;
       } else {
         elMeshDot.classList.remove("connected");
         elMeshLabel.textContent = "MeshCore Disconnected (Radio Optional)";

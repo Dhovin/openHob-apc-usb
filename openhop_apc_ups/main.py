@@ -87,6 +87,11 @@ async def async_main() -> None:
                 stop_event,
                 interval=3.0,
                 command_handler=mesh_handler,
+                mesh_info_fn=lambda: {
+                    "port": mesh_client.active_port,
+                    "node_name": mesh_client.node_name,
+                    "public_key": mesh_client.public_key,
+                },
             ),
             name="runtime-writer",
         )

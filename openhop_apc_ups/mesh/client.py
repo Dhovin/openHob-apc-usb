@@ -15,9 +15,11 @@ from .constants import (
     ADVERT_TYPE_ZERO_HOP,
     CMD_APP_START,
     CMD_DEVICE_QUERY,
+    CMD_GET_STATS,
     CMD_SEND_CHANNEL_TXT_MSG,
     CMD_SEND_SELF_ADVERT,
     CMD_SEND_TXT_MSG,
+    CMD_SET_DEVICE_TIME,
     CMD_SYNC_NEXT_MESSAGE,
     FRAME_INBOUND_PREFIX,
     FRAME_OUTBOUND_PREFIX,
@@ -30,7 +32,10 @@ from .constants import (
     RESP_CODE_ERR,
     RESP_CODE_NO_MORE_MESSAGES,
     RESP_CODE_OK,
+    RESP_CODE_SELF_INFO,
     RESP_CODE_SENT,
+    RESP_CODE_STATS,
+    STATS_TYPE_PACKETS,
     TXT_TYPE_PLAIN,
 )
 
@@ -64,10 +69,24 @@ class MeshCoreClient:
         self._response_queue: asyncio.Queue[bytes] = asyncio.Queue()
         self._message_waiting = asyncio.Event()
         self._reader_task: asyncio.Task[None] | None = None
+        self._node_name: str | None = None
+        self._public_key: str | None = None
 
     @property
     def connected(self) -> bool:
         return self._connected.is_set()
+
+    @property
+    def active_port(self) -> int:
+        return self._port
+
+    @property
+    def node_name(self) -> str | None:
+        return self._node_name
+
+    @property
+    def public_key(self) -> str | None:
+        return self._public_key
 
     async def close(self) -> None:
         self._stop_requested.set()
@@ -195,8 +214,13 @@ class MeshCoreClient:
             logger.debug("Cannot send self-advert: MeshCore disconnected")
             return False
 
-        advert_type = ADVERT_TYPE_FLOOD if flood else ADVERT_TYPE_ZERO_HOP
-        payload = bytes([CMD_SEND_SELF_ADVERT, advert_type])
+        # Official meshcore_py sends 1-byte [0x07] for zero-hop and 2-byte [0x07, 0x01] for flood.
+        payload = (
+            bytes([CMD_SEND_SELF_ADVERT, ADVERT_TYPE_FLOOD])
+            if flood
+            else bytes([CMD_SEND_SELF_ADVERT])
+        )
+        identity_desc = self._node_name or (self._public_key[:12] if self._public_key else "unknown")
 
         try:
             async with self._command_lock:
@@ -206,13 +230,56 @@ class MeshCoreClient:
                     command_label="send_self_advert",
                 )
             if frame[0] == RESP_CODE_OK:
-                logger.info("MeshCore %s self-advert sent", "flood" if flood else "zero-hop")
+                logger.info(
+                    "MeshCore %s self-advert sent via %s (port %s)",
+                    "flood" if flood else "zero-hop",
+                    identity_desc,
+                    self._port,
+                )
                 return True
-            logger.warning("MeshCore self-advert rejected with code=%s", frame[0])
+            err_detail = frame[1] if len(frame) > 1 else None
+            logger.warning(
+                "MeshCore self-advert rejected via %s (port %s, code=%s, err=%s)",
+                identity_desc,
+                self._port,
+                frame[0],
+                err_detail,
+            )
             return False
         except Exception as exc:
-            logger.warning("Failed to send self-advert: %s", exc)
+            logger.warning("Failed to send self-advert via %s (port %s): %s", identity_desc, self._port, exc)
             return False
+
+    async def get_packet_stats(self) -> dict[str, int] | None:
+        """Query MeshCore Companion packet TX/RX counters via CMD_GET_STATS."""
+        if not self.connected:
+            return None
+
+        payload = bytes([CMD_GET_STATS, STATS_TYPE_PACKETS])
+        try:
+            async with self._command_lock:
+                frame = await self._send_command_expect(
+                    payload,
+                    expected_codes={RESP_CODE_STATS, RESP_CODE_ERR},
+                    command_label="get_packet_stats",
+                )
+            if frame[0] != RESP_CODE_STATS or len(frame) < 30 or frame[1] != STATS_TYPE_PACKETS:
+                return None
+            recv, sent, flood_tx, direct_tx, flood_rx, direct_rx, recv_errors = struct.unpack(
+                "<IIIIIII", frame[2:30]
+            )
+            return {
+                "recv": recv,
+                "sent": sent,
+                "flood_tx": flood_tx,
+                "direct_tx": direct_tx,
+                "flood_rx": flood_rx,
+                "direct_rx": direct_rx,
+                "recv_errors": recv_errors,
+            }
+        except Exception as exc:
+            logger.debug("get_packet_stats unavailable: %s", exc)
+            return None
 
     async def _connect_and_process(
         self,
@@ -246,7 +313,14 @@ class MeshCoreClient:
         await self._startup_handshake()
 
         self._connected.set()
-        logger.info("Connected to MeshCore Companion Frame Server at %s:%s", self._host, self._port)
+        short_pk = self._public_key[:12] if self._public_key else "unknown"
+        logger.info(
+            "Connected to MeshCore Companion Frame Server at %s:%s (name=%s, pubkey=%s...)",
+            self._host,
+            self._port,
+            self._node_name or "unknown",
+            short_pk,
+        )
 
         try:
             while not stop_event.is_set() and not self._stop_requested.is_set():
@@ -266,18 +340,40 @@ class MeshCoreClient:
         finally:
             await self._teardown_connection()
 
+    def _parse_self_info(self, frame: bytes) -> None:
+        """Extract public key and node name from RESP_CODE_SELF_INFO frame."""
+        if len(frame) >= 36 and frame[0] == RESP_CODE_SELF_INFO:
+            self._public_key = frame[4:36].hex()
+            if len(frame) > 58:
+                raw_name = frame[58:].split(b"\x00", 1)[0].decode("utf-8", errors="replace").strip()
+                self._node_name = raw_name or None
+            else:
+                self._node_name = None
+
     async def _startup_handshake(self) -> None:
         async with self._command_lock:
-            await self._send_command_expect(
-                bytes([CMD_APP_START]) + b"\x00" * 7,
+            self_info_frame = await self._send_command_expect(
+                bytes([CMD_APP_START, 0x03]) + b"      " + b"openHop-UPS",
                 expected_codes=None,
                 command_label="app_start",
             )
+            self._parse_self_info(self_info_frame)
+
             await self._send_command_expect(
                 bytes([CMD_DEVICE_QUERY, 3]),
                 expected_codes=None,
                 command_label="device_query",
             )
+
+            # Sync companion clock so self-advert timestamps are valid and current
+            try:
+                await self._send_command_expect(
+                    bytes([CMD_SET_DEVICE_TIME]) + struct.pack("<I", int(time.time())),
+                    expected_codes={RESP_CODE_OK, RESP_CODE_ERR},
+                    command_label="set_device_time",
+                )
+            except Exception as exc:
+                logger.debug("Clock sync skipped during handshake: %s", exc)
 
     async def _drain_messages(
         self,
@@ -387,6 +483,13 @@ class MeshCoreClient:
         expected_codes: set[int] | None,
         command_label: str,
     ) -> bytes:
+        # Drain any stale unread frames before issuing the next synchronous command
+        while not self._response_queue.empty():
+            try:
+                self._response_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+
         await self._send_command(payload)
         while True:
             frame = await asyncio.wait_for(self._response_queue.get(), timeout=15.0)
@@ -399,6 +502,8 @@ class MeshCoreClient:
 
     async def _teardown_connection(self) -> None:
         self._connected.clear()
+        self._node_name = None
+        self._public_key = None
         if self._writer is not None:
             try:
                 self._writer.close()

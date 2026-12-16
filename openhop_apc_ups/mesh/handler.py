@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import time
 
@@ -199,6 +200,34 @@ class MeshHandler:
             return True, f"Test alert sent to {', '.join(succeeded)}; failed for {', '.join(failed)}"
         return False, f"Companion rejected direct message to {', '.join(failed)}"
 
+    def _companion_identity_label(self) -> tuple[str, int]:
+        raw_name = getattr(self.mesh_client, "node_name", None)
+        node_name = raw_name if isinstance(raw_name, str) and raw_name else None
+        raw_pk = getattr(self.mesh_client, "public_key", None)
+        pubkey = raw_pk if isinstance(raw_pk, str) and raw_pk else None
+        raw_port = getattr(self.mesh_client, "active_port", None)
+        port = raw_port if isinstance(raw_port, int) and not isinstance(raw_port, bool) else self.settings.meshcore_port
+
+        if node_name and pubkey:
+            return f"{node_name} ({pubkey[:8]}...)", port
+        if node_name:
+            return node_name, port
+        if pubkey:
+            return f"{pubkey[:8]}...", port
+        return "Companion", port
+
+    async def _safe_packet_stats(self) -> dict[str, int] | None:
+        get_stats_fn = getattr(self.mesh_client, "get_packet_stats", None)
+        if not callable(get_stats_fn):
+            return None
+        try:
+            res = get_stats_fn()
+            if inspect.isawaitable(res):
+                res = await res
+            return res if isinstance(res, dict) else None
+        except Exception:
+            return None
+
     async def send_zero_hop_advert(self) -> tuple[bool, str]:
         """Broadcast a zero-hop self-advertisement via the MeshCore Companion server."""
         if not self.settings.meshcore_enabled:
@@ -206,10 +235,24 @@ class MeshHandler:
         if not self.mesh_client.connected:
             return False, "MeshCore Companion server is not connected"
 
+        label, port = self._companion_identity_label()
+        before = await self._safe_packet_stats()
+
         ok = await self.mesh_client.send_self_advert(flood=False)
-        if ok:
-            return True, "Zero-hop advert sent!"
-        return False, "Companion rejected zero-hop advert"
+        if not ok:
+            return False, f"Companion {label} rejected zero-hop advert (port {port})"
+
+        if isinstance(before, dict):
+            after = await self._safe_packet_stats()
+            if isinstance(after, dict):
+                if after.get("direct_tx", 0) > before.get("direct_tx", 0):
+                    return True, f"Zero-hop advert transmitted from {label} (port {port}, direct TX #{after['direct_tx']})"
+                return (
+                    False,
+                    f"Companion {label} returned OK, but direct TX count did not increase (port {port}) — check repeater TX mode or companion port",
+                )
+
+        return True, f"Zero-hop advert sent from {label} (port {port})"
 
     async def run_beacon_loop(self, stop_event: asyncio.Event) -> None:
         """Periodic telemetry beacon loop sent only to configured direct recipients."""
